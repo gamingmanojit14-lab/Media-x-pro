@@ -58,6 +58,7 @@ sealed interface ExtractionState {
         val title: String,
         val detail: String,
         val isDrmOrUnsupported: Boolean = false,
+        val diagnosticReport: com.example.core.recovery.Http403DiagnosticReport? = null,
     ) : ExtractionState
 }
 
@@ -89,6 +90,8 @@ data class ActiveDownloadState(
     val errorMessage: String? = null,
     val savedFilePath: String? = null,
     val savedSha256: String? = null,
+    val diagnosticReport: com.example.core.recovery.Http403DiagnosticReport? = null,
 )
+
 
 

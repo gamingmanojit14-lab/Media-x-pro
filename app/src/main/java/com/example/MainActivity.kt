@@ -136,6 +136,11 @@ private fun MediaXRoot(viewModel: MediaXViewModel = viewModel()) {
                             onInjectFault = viewModel::injectSandboxFault,
                             onClearHistory = viewModel::clearHistoryLog,
                             onOpenAppSettings = { viewModel.openAppSettings(context) },
+                            onImportYouTubeCookies = viewModel::importYouTubeCookies,
+                            onClearYouTubeCookies = viewModel::clearYouTubeCookies,
+                            onSavePoTokenProvider = viewModel::savePoTokenProviderUrl,
+                            onClearHttpDiagnostic = viewModel::clearHttpDiagnostic,
+                            onReportCopied = viewModel::notifyReportCopied,
                         )
 
                         else -> ExtractScreen(
@@ -154,6 +159,9 @@ private fun MediaXRoot(viewModel: MediaXViewModel = viewModel()) {
                             onExportToPublic = viewModel::exportMediaToDeviceDownloads,
                             onDeleteItem = viewModel::deleteDownloadedItem,
                             onOpenRepairCenter = viewModel::openRepairCenter,
+                            onRunHttp403Recovery = viewModel::runHttp403SelfRepair,
+                            onDismissHttpDiagnostic = viewModel::clearHttpDiagnostic,
+                            onReportCopied = viewModel::notifyReportCopied,
                         )
                     }
                 }

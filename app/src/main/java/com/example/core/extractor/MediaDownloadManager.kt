@@ -18,8 +18,12 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import com.example.core.recovery.FailureStage
+import com.example.core.recovery.YouTube403SelfRepair
+import com.example.core.recovery.YouTubeAuthConfigStore
 import com.example.core.security.CryptoVerifier
 import com.example.core.storage.EngineFileStore
+import com.example.data.model.SignedManifest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -36,10 +40,20 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
+class HttpAccessDeniedException(
+    val httpStatus: Int,
+    val failingUrl: String,
+    val responseBodySnippet: String,
+    val responseHeaders: Map<String, String>,
+    val requestHeaders: Map<String, String>,
+) : IllegalStateException("Server returned HTTP $httpStatus")
+
 class MediaDownloadManager(
     private val context: Context,
     private val fileStore: EngineFileStore,
     private val verifier: CryptoVerifier,
+    private val http403Repair: YouTube403SelfRepair? = null,
+    private val authStore: YouTubeAuthConfigStore? = null,
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -54,6 +68,7 @@ class MediaDownloadManager(
         taskId: String,
         mediaTitle: String,
         format: MediaFormatOption,
+        manifest: SignedManifest? = null,
         onProgress: (ActiveDownloadState) -> Unit,
     ): ActiveDownloadState = withContext(Dispatchers.IO) {
         val safeBase = sanitizeFilename(mediaTitle).take(60).ifBlank { "mediax_video" }
@@ -205,6 +220,25 @@ class MediaDownloadManager(
             val cancelled = state.copy(status = DownloadTaskStatus.CANCELLED, errorMessage = "Download cancelled")
             onProgress(cancelled)
             throw e
+        } catch (e: HttpAccessDeniedException) {
+            if (outFile.exists()) outFile.delete()
+            val helper = http403Repair ?: YouTube403SelfRepair(fileStore, authStore)
+            val report = helper.diagnose(
+                stage = FailureStage.MEDIA_DOWNLOAD,
+                failingUrl = e.failingUrl,
+                httpStatusCode = e.httpStatus,
+                responseBodySnippet = e.responseBodySnippet,
+                responseHeaders = e.responseHeaders,
+                requestHeaders = e.requestHeaders,
+                manifest = manifest,
+            )
+            val failed = state.copy(
+                status = DownloadTaskStatus.FAILED,
+                errorMessage = "${report.restrictionType.label}: ${report.rootCause}",
+                diagnosticReport = report,
+            )
+            onProgress(failed)
+            failed
         } catch (e: Exception) {
             if (outFile.exists()) outFile.delete()
             val failed = state.copy(
@@ -223,10 +257,17 @@ class MediaDownloadManager(
         outFile: File,
         onTick: (Long, Long?, Long) -> Unit,
     ) {
+        val reqHeaders = http403Repair?.normalizedClientHeaders(format.sourceHeaders, format.downloadUrl)
+            ?: format.sourceHeaders
         val reqBuilder = Request.Builder().url(format.downloadUrl)
-        format.sourceHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        reqHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code == 403 || resp.code == 429) {
+                val snippet = runCatching { resp.peekBody(2048L).string() }.getOrDefault("")
+                val respHdrs = resp.headers.names().associateWith { resp.header(it).orEmpty() }
+                throw HttpAccessDeniedException(resp.code, format.downloadUrl, snippet, respHdrs, reqHeaders)
+            }
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Server returned HTTP ${resp.code}")
             }
@@ -265,10 +306,17 @@ class MediaDownloadManager(
         outFile: File,
         onTick: (ActiveDownloadState) -> Unit,
     ) {
+        val reqHeaders = http403Repair?.normalizedClientHeaders(format.sourceHeaders, format.downloadUrl)
+            ?: format.sourceHeaders
         val reqBuilder = Request.Builder().url(format.downloadUrl)
-        format.sourceHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        reqHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
         val playlist = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code == 403 || resp.code == 429) {
+                val snippet = runCatching { resp.peekBody(2048L).string() }.getOrDefault("")
+                val respHdrs = resp.headers.names().associateWith { resp.header(it).orEmpty() }
+                throw HttpAccessDeniedException(resp.code, format.downloadUrl, snippet, respHdrs, reqHeaders)
+            }
             if (!resp.isSuccessful) throw IllegalStateException("Variant playlist returned HTTP ${resp.code}")
             resp.body?.string().orEmpty()
         }

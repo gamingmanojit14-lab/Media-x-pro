@@ -1,7 +1,12 @@
 package com.example.core.extractor
 
 import android.media.MediaMetadataRetriever
+import com.example.core.recovery.FailureStage
+import com.example.core.recovery.Http403DiagnosticReport
+import com.example.core.recovery.YouTube403SelfRepair
+import com.example.core.recovery.YouTubeAuthConfigStore
 import com.example.core.storage.EngineFileStore
+import com.example.data.model.SignedManifest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -16,6 +21,8 @@ import java.util.regex.Pattern
 
 class MediaExtractorService(
     private val fileStore: EngineFileStore,
+    private val http403Repair: YouTube403SelfRepair? = null,
+    private val authStore: YouTubeAuthConfigStore? = null,
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -26,8 +33,7 @@ class MediaExtractorService(
             .build()
     }
 
-    private val userAgent =
-        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) MediaX/1.0 Mobile Safari/537.36"
+    private val userAgent = YouTube403SelfRepair.DEFAULT_CLIENT_UA
 
     private val directVideoExts = setOf("mp4", "webm", "mkv", "mov", "m4v", "3gp", "ts")
     private val directAudioExts = setOf("mp3", "m4a", "aac", "opus", "ogg", "flac", "wav")
@@ -35,7 +41,42 @@ class MediaExtractorService(
     sealed interface ExtractResult {
         data class Ok(val media: ExtractedMedia) : ExtractResult
         data class EngineBroken(val engineId: String, val title: String, val detail: String) : ExtractResult
+        data class AccessRestricted(val report: Http403DiagnosticReport) : ExtractResult
         data class Failed(val title: String, val detail: String, val isDrmOrUnsupported: Boolean = false) : ExtractResult
+    }
+
+    private fun buildRequestHeaders(url: String): Map<String, String> {
+        val base = mapOf("User-Agent" to userAgent)
+        return http403Repair?.normalizedClientHeaders(base, url) ?: base.let {
+            val cookie = authStore?.cookieHeaderForUrl(url)
+            if (!cookie.isNullOrBlank()) it + ("Cookie" to cookie) else it
+        }
+    }
+
+    private fun Request.Builder.applyHeaders(headers: Map<String, String>): Request.Builder {
+        headers.forEach { (k, v) -> header(k, v) }
+        return this
+    }
+
+    private fun diagnoseRestriction(
+        url: String,
+        statusCode: Int,
+        bodySnippet: String,
+        responseHeaders: Map<String, String>,
+        requestHeaders: Map<String, String>,
+        manifest: SignedManifest? = null,
+    ): ExtractResult.AccessRestricted {
+        val helper = http403Repair ?: YouTube403SelfRepair(fileStore, authStore)
+        val report = helper.diagnose(
+            stage = FailureStage.METADATA_EXTRACTION,
+            failingUrl = url,
+            httpStatusCode = statusCode,
+            responseBodySnippet = bodySnippet,
+            responseHeaders = responseHeaders,
+            requestHeaders = requestHeaders,
+            manifest = manifest,
+        )
+        return ExtractResult.AccessRestricted(report)
     }
 
     suspend fun extract(rawUrl: String): ExtractResult = withContext(Dispatchers.IO) {
@@ -173,14 +214,20 @@ class MediaExtractorService(
         var contentType = if (isAudio) "audio/mpeg" else "video/mp4"
         var dispositionName: String? = null
 
+        val reqHeaders = buildRequestHeaders(url)
         val probeReq = Request.Builder()
             .url(url)
-            .header("User-Agent", userAgent)
+            .applyHeaders(reqHeaders)
             .header("Range", "bytes=0-0")
             .get()
             .build()
 
         httpClient.newCall(probeReq).execute().use { resp ->
+            if (resp.code == 403 || resp.code == 429) {
+                val snippet = runCatching { resp.peekBody(2048L).string() }.getOrDefault("")
+                val respHdrs = resp.headers.names().associateWith { resp.header(it).orEmpty() }
+                return diagnoseRestriction(url, resp.code, snippet, respHdrs, reqHeaders)
+            }
             if (!resp.isSuccessful && resp.code != 206) {
                 return ExtractResult.Failed(
                     title = "Remote server returned HTTP ${resp.code}",
@@ -286,8 +333,14 @@ class MediaExtractorService(
         overrideThumb: String? = null,
         overrideDesc: String? = null,
     ): ExtractResult {
-        val req = Request.Builder().url(url).header("User-Agent", userAgent).get().build()
+        val reqHeaders = buildRequestHeaders(url)
+        val req = Request.Builder().url(url).applyHeaders(reqHeaders).get().build()
         val xml = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 403 || resp.code == 429) {
+                val snippet = runCatching { resp.peekBody(2048L).string() }.getOrDefault("")
+                val respHdrs = resp.headers.names().associateWith { resp.header(it).orEmpty() }
+                return diagnoseRestriction(url, resp.code, snippet, respHdrs, reqHeaders)
+            }
             if (!resp.isSuccessful) {
                 return ExtractResult.Failed(
                     title = "DASH manifest returned HTTP ${resp.code}",
@@ -341,8 +394,14 @@ class MediaExtractorService(
         overrideThumb: String? = null,
         overrideDesc: String? = null,
     ): ExtractResult {
-        val req = Request.Builder().url(url).header("User-Agent", userAgent).get().build()
+        val reqHeaders = buildRequestHeaders(url)
+        val req = Request.Builder().url(url).applyHeaders(reqHeaders).get().build()
         val body = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 403 || resp.code == 429) {
+                val snippet = runCatching { resp.peekBody(2048L).string() }.getOrDefault("")
+                val respHdrs = resp.headers.names().associateWith { resp.header(it).orEmpty() }
+                return diagnoseRestriction(url, resp.code, snippet, respHdrs, reqHeaders)
+            }
             if (!resp.isSuccessful) {
                 return ExtractResult.Failed(
                     title = "HLS playlist returned HTTP ${resp.code}",
@@ -540,14 +599,20 @@ class MediaExtractorService(
     }
 
     private fun extractHtmlPage(url: String, host: String): ExtractResult {
+        val reqHeaders = buildRequestHeaders(url)
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", userAgent)
+            .applyHeaders(reqHeaders)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .get()
             .build()
 
         val html = httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 403 || resp.code == 429) {
+                val snippet = runCatching { resp.peekBody(4096L).string() }.getOrDefault("")
+                val respHdrs = resp.headers.names().associateWith { resp.header(it).orEmpty() }
+                return diagnoseRestriction(url, resp.code, snippet, respHdrs, reqHeaders)
+            }
             if (!resp.isSuccessful) {
                 return ExtractResult.Failed(
                     title = "Page returned HTTP ${resp.code}",

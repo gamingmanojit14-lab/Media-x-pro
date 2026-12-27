@@ -17,6 +17,12 @@ import com.example.core.extractor.MediaFormatOption
 import com.example.core.manifest.ManifestRepository
 import com.example.core.player.MediaMimeHelper
 import com.example.core.player.PlayerMediaRequest
+import com.example.core.recovery.FailureStage
+import com.example.core.recovery.Http403DiagnosticReport
+import com.example.core.recovery.RecoveryCorrection
+import com.example.core.recovery.YouTube403SelfRepair
+import com.example.core.recovery.YouTubeAuthConfig
+import com.example.core.recovery.YouTubeAuthConfigStore
 import com.example.core.repair.SelfHealingOrchestrator
 import com.example.core.security.CryptoVerifier
 import com.example.core.security.TrustedKeyPin
@@ -38,7 +44,9 @@ import com.example.data.model.StorageTelemetry
 import com.example.data.model.SystemHealthSummary
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +54,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -89,6 +98,10 @@ data class MediaXUiState(
     val activeDownload: ActiveDownloadState? = null,
     val pendingRetryExtractUrl: String? = null,
     val activePlayerRequest: PlayerMediaRequest? = null,
+    // YouTube HTTP 403 / 429 Self-Repair state
+    val youtubeAuthConfig: YouTubeAuthConfig = YouTubeAuthConfig(),
+    val lastHttpDiagnostic: Http403DiagnosticReport? = null,
+    val isRecoveringHttp403: Boolean = false,
 )
 
 class MediaXViewModel(application: Application) : AndroidViewModel(application) {
@@ -97,11 +110,13 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     private val dao = db.mediaXDao()
     private val verifier = CryptoVerifier()
     private val fileStore = EngineFileStore(application, verifier)
+    private val authStore = YouTubeAuthConfigStore(application)
+    private val http403Repair = YouTube403SelfRepair(fileStore, authStore)
     private val manifestRepo = ManifestRepository(application, fileStore, verifier)
     private val diagnosticEngine = DiagnosticEngine(fileStore, verifier, dao)
     private val orchestrator = SelfHealingOrchestrator(fileStore, verifier, diagnosticEngine, dao)
-    private val extractorService = MediaExtractorService(fileStore)
-    private val downloadManager = MediaDownloadManager(application, fileStore, verifier)
+    private val extractorService = MediaExtractorService(fileStore, http403Repair, authStore)
+    private val downloadManager = MediaDownloadManager(application, fileStore, verifier, http403Repair, authStore)
 
     private var downloadJob: Job? = null
 
@@ -111,6 +126,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.SYSTEM.name) ?: ThemeMode.SYSTEM.name)
             }.getOrDefault(ThemeMode.SYSTEM),
+            youtubeAuthConfig = authStore.readConfig(),
         ),
     )
     val uiState: StateFlow<MediaXUiState> = _uiState.asStateFlow()
@@ -400,6 +416,23 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 }
+                is MediaExtractorService.ExtractResult.AccessRestricted -> {
+                    val report = res.report
+                    http403Repair.persistReportToRoom(dao, report)
+                    _uiState.update {
+                        it.copy(
+                            lastHttpDiagnostic = report,
+                            extractionState = ExtractionState.Error(
+                                url = target,
+                                title = report.restrictionType.label,
+                                detail = report.rootCause,
+                                isDrmOrUnsupported = false,
+                                diagnosticReport = report,
+                            ),
+                            pendingRetryExtractUrl = target,
+                        )
+                    }
+                }
                 is MediaExtractorService.ExtractResult.Failed -> {
                     _uiState.update {
                         it.copy(
@@ -411,6 +444,223 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                             ),
                         )
                     }
+                }
+            }
+        }
+    }
+
+    // ---- YouTube HTTP 403 / 429 Self-Repair & Optional Authorized Config ----
+
+    fun importYouTubeCookies(uri: Uri) {
+        viewModelScope.launch {
+            authStore.importCookiesFromUri(uri)
+                .onSuccess { cfg ->
+                    _uiState.update {
+                        it.copy(
+                            youtubeAuthConfig = cfg,
+                            lastBannerMessage = "Imported authorized cookies for ${cfg.cookieDomainCount} domain(s) (values redacted).",
+                            lastBannerIsError = false,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            lastBannerMessage = err.message ?: "Could not import cookies file.",
+                            lastBannerIsError = true,
+                        )
+                    }
+                }
+        }
+    }
+
+    fun clearYouTubeCookies() {
+        val cfg = authStore.clearCookies()
+        _uiState.update {
+            it.copy(
+                youtubeAuthConfig = cfg,
+                lastBannerMessage = "Cleared saved YouTube cookies.",
+                lastBannerIsError = false,
+            )
+        }
+    }
+
+    fun savePoTokenProviderUrl(url: String) {
+        authStore.savePoTokenProviderUrl(url)
+            .onSuccess { cfg ->
+                _uiState.update {
+                    it.copy(
+                        youtubeAuthConfig = cfg,
+                        lastBannerMessage = if (cfg.hasPoTokenProvider) {
+                            "Saved HTTPS PO Token provider endpoint."
+                        } else {
+                            "Cleared PO Token provider."
+                        },
+                        lastBannerIsError = false,
+                    )
+                }
+            }
+            .onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        lastBannerMessage = err.message ?: "Invalid PO Token provider URL.",
+                        lastBannerIsError = true,
+                    )
+                }
+            }
+    }
+
+    fun clearHttpDiagnostic() {
+        _uiState.update { it.copy(lastHttpDiagnostic = null) }
+    }
+
+    fun notifyReportCopied() {
+        _uiState.update {
+            it.copy(lastBannerMessage = "Sanitized diagnostic report copied.", lastBannerIsError = false)
+        }
+    }
+
+    /**
+     * Executes genuine, bounded YouTube HTTP 403/429 self-repair:
+     * 1) Updates outdated yt-dlp via the signed ECDSA P-256 + SHA-256 manifest pipeline.
+     * 2) Normalizes client headers & applies optional authorized cookies over HTTPS.
+     * 3) Refreshes metadata if URL expired or failure occurred during download.
+     * 4) Applies exponential backoff (respecting Retry-After on HTTP 429).
+     * 5) Never retries an unchanged rejected request.
+     * 6) Never marks fixed until a real HTTPS verification probe returns HTTP 200/206.
+     */
+    fun runHttp403SelfRepair() {
+        val state = _uiState.value
+        val currentReport = state.lastHttpDiagnostic ?: return
+        val manifest = state.manifest
+        if (state.isRecoveringHttp403) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRecoveringHttp403 = true) }
+            val originalUrl = state.pendingRetryExtractUrl
+                ?: state.inputUrl.takeIf { it.isNotBlank() }
+                ?: currentReport.sanitizedUrl
+
+            var correction = RecoveryCorrection.NONE
+            var updatedReport = currentReport
+
+            // Step A: Update yt-dlp through signed in-app update system if outdated
+            if (currentReport.ytDlpOutdated && manifest != null) {
+                val outcome = orchestrator.repairComponent(
+                    manifest = manifest,
+                    componentId = "yt_dlp",
+                    expectedVaultChecksum = state.expectedVaultChecksum,
+                    simulateTamperedFailure = false,
+                ) {}
+                if (outcome == RepairOutcome.SUCCESS) {
+                    correction = RecoveryCorrection.UPDATED_YTDLP
+                    val net = state.network ?: manifestRepo.probeNetwork(manifest.httpsEndpoint)
+                    val snap = diagnosticEngine.runFullScan(manifest, net, state.expectedVaultChecksum)
+                    _uiState.update {
+                        it.copy(
+                            engines = snap.engines,
+                            storage = snap.storage,
+                            summary = snap.summary,
+                        )
+                    }
+                }
+            }
+
+            // Step B: Normalize headers (and optional user-supplied authorized cookies)
+            val normalizedHeaders = http403Repair.normalizedClientHeaders(
+                existing = mapOf("User-Agent" to YouTube403SelfRepair.DEFAULT_CLIENT_UA),
+                targetUrl = originalUrl,
+            )
+            if (correction == RecoveryCorrection.NONE && currentReport.headerIssues.isNotEmpty()) {
+                correction = RecoveryCorrection.NORMALIZED_HEADERS
+            }
+            if (correction == RecoveryCorrection.NONE && state.youtubeAuthConfig.hasCookies) {
+                correction = RecoveryCorrection.APPLIED_USER_COOKIES
+            }
+            if (correction == RecoveryCorrection.NONE &&
+                (currentReport.urlExpired || currentReport.stage == FailureStage.MEDIA_DOWNLOAD)
+            ) {
+                correction = RecoveryCorrection.REFRESHED_METADATA
+            }
+
+            // Rule 10 & 11: NEVER retry an unchanged rejected request
+            if (!http403Repair.canRetryMeaningfully(correction, currentReport.retryAttempt)) {
+                updatedReport = currentReport.copy(
+                    verifiedWorking = false,
+                    correctionApplied = RecoveryCorrection.NONE,
+                    recommendedAction = if (currentReport.retryAttempt >= YouTube403SelfRepair.MAX_MEANINGFUL_RETRIES) {
+                        "Reached retry limit (${YouTube403SelfRepair.MAX_MEANINGFUL_RETRIES}). Review the sanitized report before making further requests."
+                    } else {
+                        "No meaningful in-app correction available. Supply optional authorized cookies / legitimate PO Token provider in Settings, or wait for rate limit recovery."
+                    },
+                )
+                http403Repair.persistReportToRoom(dao, updatedReport)
+                _uiState.update {
+                    it.copy(
+                        isRecoveringHttp403 = false,
+                        lastHttpDiagnostic = updatedReport,
+                        lastBannerMessage = "Cannot auto-fix HTTP ${currentReport.httpStatusCode ?: 403} without a new valid correction.",
+                        lastBannerIsError = true,
+                    )
+                }
+                return@launch
+            }
+
+            // Exponential backoff (honors server Retry-After on HTTP 429)
+            val waitMs = http403Repair.computeBackoffDelayMs(currentReport.retryAttempt, currentReport.retryAfterSec)
+            delay(waitMs)
+
+            // Step C: Real metadata refresh + real HTTPS verification probe
+            val (probeStatus, probeOk) = withContext(Dispatchers.IO) {
+                http403Repair.verifyUrlAccessible(originalUrl, normalizedHeaders)
+            }
+
+            val nextAttempt = currentReport.retryAttempt + 1
+            if (probeOk) {
+                val (ytVer, ytOut, extVer) = http403Repair.readActiveVersions(manifest)
+                val verified = currentReport.copy(
+                    httpStatusCode = probeStatus,
+                    ytDlpVersion = ytVer,
+                    ytDlpOutdated = ytOut,
+                    extractorVersion = extVer,
+                    urlExpired = false,
+                    headerIssues = emptyList(),
+                    retryAttempt = nextAttempt,
+                    correctionApplied = correction,
+                    verifiedWorking = true,
+                    recommendedAction = "Real HTTPS verification probe succeeded (HTTP $probeStatus). You can extract or download now.",
+                )
+                http403Repair.persistReportToRoom(dao, verified)
+                _uiState.update {
+                    it.copy(
+                        isRecoveringHttp403 = false,
+                        lastHttpDiagnostic = verified,
+                        lastBannerMessage = "Verified access fixed (HTTP $probeStatus) after ${correction.label}.",
+                        lastBannerIsError = false,
+                    )
+                }
+                // Refresh metadata cleanly once access is actually verified
+                if (originalUrl.startsWith("http://") || originalUrl.startsWith("https://")) {
+                    extractUrl(originalUrl)
+                }
+            } else {
+                val reDiagnosed = http403Repair.diagnose(
+                    stage = currentReport.stage,
+                    failingUrl = originalUrl,
+                    httpStatusCode = probeStatus ?: currentReport.httpStatusCode,
+                    requestHeaders = normalizedHeaders,
+                    manifest = manifest,
+                    retryAttempt = nextAttempt,
+                    correctionApplied = correction,
+                ).copy(verifiedWorking = false)
+                http403Repair.persistReportToRoom(dao, reDiagnosed)
+                _uiState.update {
+                    it.copy(
+                        isRecoveringHttp403 = false,
+                        lastHttpDiagnostic = reDiagnosed,
+                        lastBannerMessage = "Still blocked (HTTP ${reDiagnosed.httpStatusCode ?: "error"}). Diagnostic report updated.",
+                        lastBannerIsError = true,
+                    )
                 }
             }
         }
@@ -449,6 +699,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                     taskId = taskId,
                     mediaTitle = success.media.title,
                     format = format,
+                    manifest = state.manifest,
                 ) { progressState ->
                     _uiState.update { it.copy(activeDownload = progressState) }
                 }
@@ -479,9 +730,19 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     refreshStorageOnly()
                 } else if (finalState.status == DownloadTaskStatus.FAILED) {
+                    val diag = finalState.diagnosticReport
+                    if (diag != null) {
+                        http403Repair.persistReportToRoom(dao, diag)
+                    }
                     _uiState.update {
                         it.copy(
-                            lastBannerMessage = "Download failed: ${finalState.errorMessage}",
+                            lastHttpDiagnostic = diag ?: it.lastHttpDiagnostic,
+                            pendingRetryExtractUrl = if (diag != null) success.media.sourceUrl else it.pendingRetryExtractUrl,
+                            lastBannerMessage = if (diag != null) {
+                                "${diag.restrictionType.label} during Media Download. See diagnostic report."
+                            } else {
+                                "Download failed: ${finalState.errorMessage}"
+                            },
                             lastBannerIsError = true,
                         )
                     }

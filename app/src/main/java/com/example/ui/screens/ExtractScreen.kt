@@ -97,6 +97,7 @@ import com.example.core.extractor.MediaFormatOption
 import com.example.core.extractor.StreamKind
 import com.example.data.local.DownloadedMediaEntity
 import com.example.data.model.HealthStatus
+import com.example.ui.components.Http403DiagnosticCard
 import com.example.ui.components.MetaRow
 import com.example.ui.components.SettingsSectionLabel
 import com.example.ui.components.StatusTag
@@ -137,6 +138,9 @@ fun ExtractScreen(
     onExportToPublic: (DownloadedMediaEntity) -> Unit,
     onDeleteItem: (DownloadedMediaEntity) -> Unit,
     onOpenRepairCenter: () -> Unit,
+    onRunHttp403Recovery: () -> Unit,
+    onDismissHttpDiagnostic: () -> Unit,
+    onReportCopied: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -401,6 +405,21 @@ fun ExtractScreen(
                     }
                 }
 
+                // YouTube HTTP 403 / 429 Self-Repair Diagnostic Card
+                val httpDiag = uiState.lastHttpDiagnostic
+                if (httpDiag != null) {
+                    item {
+                        Http403DiagnosticCard(
+                            report = httpDiag,
+                            isRecovering = uiState.isRecoveringHttp403,
+                            onRunRecovery = onRunHttp403Recovery,
+                            onOpenSettings = onOpenRepairCenter,
+                            onDismiss = onDismissHttpDiagnostic,
+                            onCopied = onReportCopied,
+                        )
+                    }
+                }
+
                 // Extraction State Output
                 when (val ext = uiState.extractionState) {
                     is ExtractionState.Idle -> Unit
@@ -465,7 +484,8 @@ fun ExtractScreen(
                     }
 
                     is ExtractionState.Error -> {
-                        item {
+                        if (ext.diagnosticReport == null || uiState.lastHttpDiagnostic == null) {
+                            item {
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = if (ext.isDrmOrUnsupported) MaterialTheme.colorScheme.surfaceContainer else sem.errorBg,
@@ -493,6 +513,7 @@ fun ExtractScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
+                                }
                                 }
                             }
                         }

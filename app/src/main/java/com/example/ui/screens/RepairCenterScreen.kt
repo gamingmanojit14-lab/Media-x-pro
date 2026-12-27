@@ -1,6 +1,12 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,6 +32,8 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Cookie
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
@@ -43,6 +51,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.VideoSettings
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,6 +62,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -69,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -124,12 +135,31 @@ fun RepairCenterScreen(
     onInjectFault: (String) -> Unit,
     onClearHistory: () -> Unit,
     onOpenAppSettings: () -> Unit,
+    onImportYouTubeCookies: (Uri) -> Unit,
+    onClearYouTubeCookies: () -> Unit,
+    onSavePoTokenProvider: (String) -> Unit,
+    onClearHttpDiagnostic: () -> Unit,
+    onReportCopied: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
+    val context = LocalContext.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val sem = LocalSemanticColors.current
     var showSelfTest by remember { mutableStateOf(false) }
+    var showPoTokenDialog by remember { mutableStateOf(false) }
+    var poTokenDraft by remember(uiState.youtubeAuthConfig.poTokenProviderUrl) {
+        mutableStateOf(uiState.youtubeAuthConfig.poTokenProviderUrl.orEmpty())
+    }
+    var poTokenValidationError by remember { mutableStateOf<String?>(null) }
+
+    val cookiePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            onImportYouTubeCookies(uri)
+        }
+    }
 
     val nonRepairableReports = remember(reports) {
         reports.filter {
@@ -512,6 +542,182 @@ fun RepairCenterScreen(
                     }
                 }
 
+                // 5b. YouTube Access & 403 Recovery
+                item { SettingsSectionLabel("YouTube Access & 403 Recovery") }
+                item {
+                    val authCfg = uiState.youtubeAuthConfig
+                    val lastDiag = uiState.lastHttpDiagnostic
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        // Optional YouTube Cookies row
+                        Surface(
+                            shape = segmentedGroupShape(0, 3),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Cookie,
+                                    contentDescription = null,
+                                    tint = if (authCfg.hasCookies) sem.healthyFg else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Optional YouTube Cookies", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        text = if (authCfg.hasCookies) {
+                                            "Saved for ${authCfg.cookieDomainCount} YouTube domain(s) (redacted)"
+                                        } else {
+                                            "Import Netscape cookies.txt for authorized content"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (authCfg.hasCookies) {
+                                    TextButton(
+                                        onClick = onClearYouTubeCookies,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("clear_yt_cookies_button"),
+                                    ) {
+                                        Text("Clear")
+                                    }
+                                }
+                                TextButton(
+                                    onClick = { cookiePicker.launch(arrayOf("text/plain", "*/*")) },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("import_yt_cookies_button"),
+                                ) {
+                                    Text("Import")
+                                }
+                            }
+                        }
+
+                        // Optional PO Token Provider row
+                        Surface(
+                            shape = segmentedGroupShape(1, 3),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Key,
+                                    contentDescription = null,
+                                    tint = if (authCfg.hasPoTokenProvider) sem.healthyFg else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("PO Token Provider (Optional)", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        text = authCfg.poTokenProviderUrl?.let { "HTTPS endpoint configured" }
+                                            ?: "Legitimate HTTPS provider only (never forged)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (authCfg.hasPoTokenProvider) {
+                                    TextButton(
+                                        onClick = { onSavePoTokenProvider("") },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("clear_po_token_button"),
+                                    ) {
+                                        Text("Clear")
+                                    }
+                                }
+                                TextButton(
+                                    onClick = {
+                                        poTokenDraft = authCfg.poTokenProviderUrl.orEmpty()
+                                        poTokenValidationError = null
+                                        showPoTokenDialog = true
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("configure_po_token_button"),
+                                ) {
+                                    Text(if (authCfg.hasPoTokenProvider) "Edit" else "Set")
+                                }
+                            }
+                        }
+
+                        // Last HTTP 403/429 Diagnostic status row
+                        Surface(
+                            shape = segmentedGroupShape(2, 3),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.NetworkCheck,
+                                    contentDescription = null,
+                                    tint = when {
+                                        lastDiag == null || lastDiag.verifiedWorking -> sem.healthyFg
+                                        lastDiag.httpStatusCode == 429 -> sem.warningFg
+                                        else -> sem.errorFg
+                                    },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Last HTTP 403/429 Diagnostic", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        text = if (lastDiag != null) {
+                                            "HTTP ${lastDiag.httpStatusCode ?: "—"} • ${lastDiag.stage.label}${if (lastDiag.verifiedWorking) " • Verified fixed" else ""}"
+                                        } else {
+                                            "No recent 403/429 errors"
+                                        },
+                                        style = MonoMetaStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (lastDiag != null) {
+                                    IconButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("MediaX HTTP Diagnostic", lastDiag.toSanitizedReportText()))
+                                            onReportCopied()
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("settings_copy_403_report_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.ContentCopy,
+                                            contentDescription = "Copy sanitized diagnostic report",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = onClearHttpDiagnostic,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("settings_clear_403_report_button"),
+                                    ) {
+                                        Text("Clear")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 6. Failure Transparency
                 if (nonRepairableReports.isNotEmpty()) {
                     item { SettingsSectionLabel("Manual Action & Limits") }
@@ -739,6 +945,69 @@ fun RepairCenterScreen(
                 }
             }
         }
+    }
+
+    if (showPoTokenDialog) {
+        AlertDialog(
+            onDismissRequest = { showPoTokenDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.Key,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            },
+            title = { Text("PO Token Provider") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter an optional, legitimate HTTPS PO Token provider endpoint. MediaX never fabricates tokens or allows plain HTTP endpoints.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = poTokenDraft,
+                        onValueChange = {
+                            poTokenDraft = it
+                            poTokenValidationError = null
+                        },
+                        label = { Text("HTTPS Provider URL") },
+                        placeholder = { Text("https://provider.example/token") },
+                        singleLine = true,
+                        isError = poTokenValidationError != null,
+                        supportingText = poTokenValidationError?.let { err -> { Text(err) } },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("po_token_url_input"),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = poTokenDraft.trim()
+                        if (trimmed.isNotEmpty() && !trimmed.startsWith("https://", ignoreCase = true)) {
+                            poTokenValidationError = "Endpoint must start with https://"
+                            return@Button
+                        }
+                        onSavePoTokenProvider(trimmed)
+                        showPoTokenDialog = false
+                    },
+                    shape = CircleShape,
+                    modifier = Modifier.testTag("save_po_token_button"),
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showPoTokenDialog = false },
+                    modifier = Modifier.testTag("cancel_po_token_button"),
+                ) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
     }
 }
 
