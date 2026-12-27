@@ -1007,7 +1007,10 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                     summary = snapshot.summary,
                     pendingRetryExtractUrl = null,
                     lastBannerMessage = when {
-                        simulateTampered -> "Tampered package blocked — working engine preserved."
+                        simulateTampered && blocked == 0 && succeeded > 0 ->
+                            "Tampered artifact quarantined; fresh verified package passed all 8 stages."
+                        simulateTampered ->
+                            "Tampered package blocked — working engine preserved."
                         blocked == 0 -> "Verified and repaired $succeeded component(s)."
                         else -> "Repaired $succeeded; $blocked rolled back safely."
                     },

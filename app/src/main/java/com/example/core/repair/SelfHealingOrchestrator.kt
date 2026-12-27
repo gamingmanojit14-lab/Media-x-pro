@@ -10,6 +10,7 @@ import com.example.data.model.ActionType
 import com.example.data.model.RepairOutcome
 import com.example.data.model.RepairStageStep
 import com.example.data.model.SignedManifest
+import com.example.data.model.SignedPackageEntry
 import com.example.data.model.StageStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -20,7 +21,12 @@ class SelfHealingOrchestrator(
     private val verifier: CryptoVerifier,
     private val diagnosticEngine: DiagnosticEngine,
     private val dao: MediaXDao,
+    private val freshArtifactProvider: ((SignedPackageEntry) -> ByteArray)? = null,
 ) {
+    private fun fetchFreshArtifact(pkg: SignedPackageEntry): ByteArray {
+        return freshArtifactProvider?.invoke(pkg) ?: fileStore.readAssetBytes(pkg.assetFile)
+    }
+
     suspend fun repairComponent(
         manifest: SignedManifest,
         componentId: String,
@@ -55,16 +61,26 @@ class SelfHealingOrchestrator(
         delay(180)
         update(0, StageStatus.PASSED, "Confirmed target ${pkg.name} ${pkg.version}")
 
-        // Step 2: Load signed package from offline recovery vault (HTTPS fallback safe)
+        // Step 2: Load package from cache if present, else fetch from signed source.
+        // For the Tampered Package Test, seed the cache with a 1-byte corrupted copy so
+        // the real quarantine -> cache invalidation -> fresh fetch -> re-verify pipeline runs.
         update(1, StageStatus.RUNNING, "Fetching ${pkg.assetFile}")
         delay(220)
-        val rawBytes = try {
-            val bytes = fileStore.readAssetBytes(pkg.assetFile)
-            if (simulateTamperedFailure) {
-                bytes.clone().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0xFF).toByte() }
-            } else {
-                bytes
+        if (simulateTamperedFailure) {
+            try {
+                val clean = fileStore.readAssetBytes(pkg.assetFile)
+                val tampered = clean.clone().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0xFF).toByte() }
+                fileStore.writeCachedPackage(componentId, pkg.version, tampered)
+            } catch (e: Exception) {
+                update(1, StageStatus.FAILED, "Package load failed: ${e.message}")
+                return@withContext RepairOutcome.FAILED
             }
+        }
+
+        val cachedBytes = fileStore.readCachedPackage(componentId, pkg.version)
+        val loadedFromCache = cachedBytes != null
+        val rawBytes = try {
+            cachedBytes ?: fetchFreshArtifact(pkg)
         } catch (e: Exception) {
             update(1, StageStatus.FAILED, "Package load failed: ${e.message}")
             dao.insertHistory(
@@ -87,60 +103,106 @@ class SelfHealingOrchestrator(
             )
             return@withContext RepairOutcome.FAILED
         }
-        update(1, StageStatus.PASSED, "${rawBytes.size} bytes loaded (HTTPS/Offline signed)")
+        update(
+            1,
+            StageStatus.PASSED,
+            "${rawBytes.size} bytes loaded (${if (loadedFromCache) "cached artifact" else "signed source"})",
+        )
 
-        // Step 3: Verify SHA-256, ECDSA P-256 signature, ABI, DCL safety
-        update(2, StageStatus.RUNNING, "Computing SHA-256 & ECDSA P-256")
+        // Step 3: Strict verification against manifest expectations (SHA-256, ECDSA P-256, size, ABI, identity, version, fileHashes, DCL safety)
+        update(2, StageStatus.RUNNING, "Computing SHA-256, ECDSA P-256, size & ABI")
         delay(260)
-        val ver = verifier.verifyPackage(
+        val initialVer = verifier.verifyPackage(
             zipBytes = rawBytes,
             expectedSha256 = pkg.sha256,
             signatureBase64 = pkg.signature,
             packageAbi = pkg.abi,
+            expectedSizeBytes = pkg.sizeBytes,
+            expectedPackageId = pkg.id,
+            expectedVersion = pkg.version,
+            expectedFileHashes = pkg.fileHashes,
         )
-        if (!ver.allPassed) {
-            update(2, StageStatus.FAILED, ver.reason)
-            update(5, StageStatus.SKIPPED, "Existing working version preserved")
-            dao.insertHistory(
-                RepairHistoryEntity(
-                    timestamp = System.currentTimeMillis(),
-                    componentId = componentId,
-                    componentName = pkg.name,
-                    actionType = ActionType.REPAIR.name,
-                    fromVersion = fromVersion,
-                    toVersion = pkg.version,
-                    deliverySource = "Signed Offline Recovery Vault",
-                    sha256Verified = ver.sha256Ok,
-                    signatureVerified = ver.signatureOk,
-                    smokeTestPassed = false,
-                    vaultPreserved = true,
-                    retryStatus = "Blocked (integrity check failed)",
-                    outcome = RepairOutcome.ROLLED_BACK.name,
-                    details = "Auto-blocked before install: ${ver.reason}. Active engine left untouched.",
-                ),
-            )
-            return@withContext RepairOutcome.ROLLED_BACK
-        }
-        update(2, StageStatus.PASSED, "ECDSA OK • SHA-256 ${ver.computedSha256.take(12)}…")
 
-        // Step 4: Stage into app-private sandbox
+        var verifiedBytes = rawBytes
+        var quarantineNote: String? = null
+
+        if (!initialVer.allPassed) {
+            // Quarantine rejected artifact & invalidate stale/corrupted cache immediately
+            fileStore.quarantinePackage(componentId, pkg.version, rawBytes, initialVer.reason)
+            fileStore.invalidateCachedPackage(componentId, pkg.version)
+            update(
+                2,
+                StageStatus.RUNNING,
+                "Quarantined bad artifact (${initialVer.computedSha256.take(12)}…); cache cleared — fetching fresh verified copy",
+            )
+            delay(260)
+
+            // Fetch fresh artifact strictly from authoritative source and re-verify completely
+            val freshBytes = try {
+                fetchFreshArtifact(pkg)
+            } catch (e: Exception) {
+                val failMsg = "Initial check failed (${initialVer.reason}). Fresh fetch failed: ${e.message}. Active version preserved."
+                update(2, StageStatus.FAILED, failMsg)
+                update(5, StageStatus.SKIPPED, "Existing working version preserved")
+                recordIntegrityFailure(componentId, pkg, fromVersion, initialVer.sha256Ok, initialVer.signatureOk, failMsg)
+                return@withContext RepairOutcome.ROLLED_BACK
+            }
+
+            val freshVer = verifier.verifyPackage(
+                zipBytes = freshBytes,
+                expectedSha256 = pkg.sha256,
+                signatureBase64 = pkg.signature,
+                packageAbi = pkg.abi,
+                expectedSizeBytes = pkg.sizeBytes,
+                expectedPackageId = pkg.id,
+                expectedVersion = pkg.version,
+                expectedFileHashes = pkg.fileHashes,
+            )
+
+            if (!freshVer.allPassed) {
+                fileStore.quarantinePackage(componentId, pkg.version, freshBytes, freshVer.reason)
+                fileStore.invalidateCachedPackage(componentId, pkg.version)
+                val failMsg = "Fresh artifact also failed [${freshVer.failedChecks.joinToString()}]: ${freshVer.reason}. Quarantined; active version preserved."
+                update(2, StageStatus.FAILED, failMsg)
+                update(5, StageStatus.SKIPPED, "Existing working version preserved")
+                recordIntegrityFailure(componentId, pkg, fromVersion, freshVer.sha256Ok, freshVer.signatureOk, failMsg)
+                return@withContext RepairOutcome.ROLLED_BACK
+            }
+
+            // Fresh artifact passed all checks — cache verified bytes and proceed
+            fileStore.writeCachedPackage(componentId, pkg.version, freshBytes)
+            verifiedBytes = freshBytes
+            quarantineNote = "Quarantined bad (${initialVer.computedSha256.take(12)}…), invalidated cache, verified fresh (${freshVer.computedSha256.take(12)}…)"
+            update(2, StageStatus.PASSED, quarantineNote)
+        } else {
+            fileStore.writeCachedPackage(componentId, pkg.version, verifiedBytes)
+            update(2, StageStatus.PASSED, "ECDSA OK • SHA-256 ${initialVer.computedSha256.take(12)}… • Size & ABI OK")
+        }
+
+        // Step 4: Stage verified bytes into app-private sandbox
         update(3, StageStatus.RUNNING, "Extracting to staging/$componentId")
         delay(180)
         try {
-            fileStore.extractZipToStaging(componentId, rawBytes)
+            fileStore.extractZipToStaging(componentId, verifiedBytes)
         } catch (e: Exception) {
             update(3, StageStatus.FAILED, e.message ?: "Extraction failed")
             return@withContext RepairOutcome.FAILED
         }
         update(3, StageStatus.PASSED, "Extracted safely inside app-private sandbox")
 
-        // Step 5: Smoke test BEFORE activation
-        update(4, StageStatus.RUNNING, "Testing staged JSON, schemas & regexes")
+        // Step 5: Smoke test + per-file manifest hash verification BEFORE activation
+        update(4, StageStatus.RUNNING, "Testing staged JSON, schemas, regexes & file hashes")
         delay(240)
         val (smokeOk, smokeMsg) = diagnosticEngine.smokeTestStaging(componentId)
-        if (!smokeOk) {
-            update(4, StageStatus.FAILED, smokeMsg)
+        val fileHashCheck = if (smokeOk && pkg.fileHashes.isNotEmpty()) {
+            verifyStagedFileHashes(componentId, pkg.fileHashes)
+        } else {
+            smokeOk to smokeMsg
+        }
+        if (!fileHashCheck.first) {
+            update(4, StageStatus.FAILED, fileHashCheck.second)
             fileStore.stagingComponentDir(componentId).deleteRecursively()
+            fileStore.invalidateCachedPackage(componentId, pkg.version)
             dao.insertHistory(
                 RepairHistoryEntity(
                     timestamp = System.currentTimeMillis(),
@@ -156,12 +218,12 @@ class SelfHealingOrchestrator(
                     vaultPreserved = true,
                     retryStatus = "Aborted (pre-activation smoke test failed)",
                     outcome = RepairOutcome.ROLLED_BACK.name,
-                    details = smokeMsg,
+                    details = fileHashCheck.second,
                 ),
             )
             return@withContext RepairOutcome.ROLLED_BACK
         }
-        update(4, StageStatus.PASSED, smokeMsg)
+        update(4, StageStatus.PASSED, fileHashCheck.second)
 
         // Step 6: Atomic promotion while preserving previous working version
         update(5, StageStatus.RUNNING, "Swapping staging → active")
@@ -233,6 +295,14 @@ class SelfHealingOrchestrator(
             ActionType.REPAIR
         }
 
+        val auditDetail = buildString {
+            if (quarantineNote != null) {
+                append(quarantineNote)
+                append(". ")
+            }
+            append("Verified (${pkg.updateType}), smoke-tested, and promoted atomically with rollback snapshot.")
+        }
+
         dao.insertHistory(
             RepairHistoryEntity(
                 timestamp = now,
@@ -241,18 +311,64 @@ class SelfHealingOrchestrator(
                 actionType = action.name,
                 fromVersion = fromVersion,
                 toVersion = pkg.version,
-                deliverySource = "Signed Offline Recovery Vault",
+                deliverySource = if (quarantineNote != null) "Quarantined & Re-fetched Verified Source" else "Signed Offline Recovery Vault",
                 sha256Verified = true,
                 signatureVerified = true,
                 smokeTestPassed = true,
                 vaultPreserved = vaultOk,
                 retryStatus = retrySummary,
                 outcome = RepairOutcome.SUCCESS.name,
-                details = "Verified (${pkg.updateType}), smoke-tested, and promoted atomically with rollback snapshot.",
+                details = auditDetail,
             ),
         )
 
         RepairOutcome.SUCCESS
+    }
+
+    private fun verifyStagedFileHashes(
+        componentId: String,
+        expectedFileHashes: Map<String, String>,
+    ): Pair<Boolean, String> {
+        val stage = fileStore.stagingComponentDir(componentId)
+        for ((name, expected) in expectedFileHashes) {
+            val file = java.io.File(stage, name)
+            if (!file.exists()) {
+                return false to "Staged file missing: $name"
+            }
+            val actual = verifier.sha256Hex(file)
+            if (!actual.equals(expected, ignoreCase = true)) {
+                return false to "Staged file '$name' SHA-256 mismatch (expected ${expected.take(12)}…, actual ${actual.take(12)}…)"
+            }
+        }
+        return true to "Passed syntax, regex & per-file SHA-256 checks (${expectedFileHashes.size} files)"
+    }
+
+    private suspend fun recordIntegrityFailure(
+        componentId: String,
+        pkg: SignedPackageEntry,
+        fromVersion: String?,
+        shaOk: Boolean,
+        sigOk: Boolean,
+        reason: String,
+    ) {
+        dao.insertHistory(
+            RepairHistoryEntity(
+                timestamp = System.currentTimeMillis(),
+                componentId = componentId,
+                componentName = pkg.name,
+                actionType = ActionType.REPAIR.name,
+                fromVersion = fromVersion,
+                toVersion = pkg.version,
+                deliverySource = "Signed Offline Recovery Vault",
+                sha256Verified = shaOk,
+                signatureVerified = sigOk,
+                smokeTestPassed = false,
+                vaultPreserved = true,
+                retryStatus = "Blocked (integrity check failed)",
+                outcome = RepairOutcome.ROLLED_BACK.name,
+                details = "Auto-blocked before install: $reason",
+            ),
+        )
     }
 
     suspend fun rollbackComponent(

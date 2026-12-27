@@ -18,9 +18,11 @@ class EngineFileStore(
     val previousDir: File = File(rootDir, "previous")
     val stagingDir: File = File(rootDir, "staging")
     val vaultDir: File = File(rootDir, "downloads_vault")
+    val cacheDir: File = File(rootDir, "cache_packages")
+    val quarantineDir: File = File(rootDir, "quarantine")
 
     init {
-        listOf(rootDir, activeDir, previousDir, stagingDir, vaultDir).forEach { it.mkdirs() }
+        listOf(rootDir, activeDir, previousDir, stagingDir, vaultDir, cacheDir, quarantineDir).forEach { it.mkdirs() }
         seedPreservedVaultIfEmpty()
     }
 
@@ -201,5 +203,59 @@ class EngineFileStore(
 
     fun readAssetBytes(assetPath: String): ByteArray {
         return context.assets.open(assetPath).use { it.readBytes() }
+    }
+
+    fun cacheFileFor(componentId: String, version: String): File {
+        return safeChild(cacheDir, "${componentId}@${version}.zip")
+    }
+
+    fun readCachedPackage(componentId: String, version: String): ByteArray? {
+        val file = cacheFileFor(componentId, version)
+        return if (file.exists() && file.isFile) runCatching { file.readBytes() }.getOrNull() else null
+    }
+
+    fun writeCachedPackage(componentId: String, version: String, bytes: ByteArray) {
+        cacheDir.mkdirs()
+        val target = cacheFileFor(componentId, version)
+        val tmp = safeChild(cacheDir, "${componentId}@${version}.zip.tmp")
+        tmp.writeBytes(bytes)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    fun invalidateCachedPackage(componentId: String, version: String): Boolean {
+        val file = cacheFileFor(componentId, version)
+        return if (file.exists()) file.delete() else false
+    }
+
+    /**
+     * Isolates a rejected/tampered/stale package archive inside app-private quarantine
+     * so it can never be activated while preserving forensic evidence.
+     */
+    fun quarantinePackage(
+        componentId: String,
+        version: String,
+        bytes: ByteArray,
+        reason: String,
+    ): File {
+        quarantineDir.mkdirs()
+        val ts = System.currentTimeMillis()
+        val badFile = safeChild(quarantineDir, "${componentId}_${version}_${ts}.bad.zip")
+        badFile.writeBytes(bytes)
+        val metaFile = safeChild(quarantineDir, "${componentId}_${version}_${ts}.reason.txt")
+        metaFile.writeText(
+            "component=$componentId\nversion=$version\nsize=${bytes.size}\nsha256=${verifier.sha256Hex(bytes)}\nreason=$reason\n",
+        )
+        return badFile
+    }
+
+    fun listQuarantinedFiles(): List<File> {
+        return quarantineDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".bad.zip") }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
     }
 }
