@@ -1,0 +1,454 @@
+package com.example.core.extractor
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.annotation.OptIn
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.Presentation
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import com.example.core.security.CryptoVerifier
+import com.example.core.storage.EngineFileStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.URI
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+
+class MediaDownloadManager(
+    private val context: Context,
+    private val fileStore: EngineFileStore,
+    private val verifier: CryptoVerifier,
+) {
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    suspend fun downloadFormat(
+        taskId: String,
+        mediaTitle: String,
+        format: MediaFormatOption,
+        onProgress: (ActiveDownloadState) -> Unit,
+    ): ActiveDownloadState = withContext(Dispatchers.IO) {
+        val safeBase = sanitizeFilename(mediaTitle).take(60).ifBlank { "mediax_video" }
+        val resTag = format.resolution.replace("×", "x").replace(" ", "_").lowercase(Locale.ROOT)
+        val ext = format.container.lowercase(Locale.ROOT).ifBlank { "mp4" }
+        val fileName = "${safeBase}_${resTag}_${System.currentTimeMillis() % 10000}.$ext"
+        val outFile = File(fileStore.vaultDir, fileName)
+
+        val downloadStartedAt = System.currentTimeMillis()
+        var state = ActiveDownloadState(
+            taskId = taskId,
+            title = mediaTitle,
+            formatLabel = format.label,
+            resolution = format.resolution,
+            sourceUrl = format.downloadUrl,
+            status = DownloadTaskStatus.DOWNLOADING,
+            bytesDownloaded = 0L,
+            totalBytes = format.estimatedSizeBytes,
+            progress = 0f,
+            startedAtMs = downloadStartedAt,
+        )
+        onProgress(state)
+
+        val tempSourceFile = File(context.cacheDir, "mediax_src_${taskId}.tmp")
+        try {
+            when {
+                format.kind == StreamKind.HLS_VARIANT -> {
+                    downloadHlsVariant(format, outFile) { updated ->
+                        state = state.copy(
+                            status = updated.status,
+                            bytesDownloaded = updated.bytesDownloaded,
+                            totalBytes = updated.totalBytes ?: format.estimatedSizeBytes,
+                            segmentsDone = updated.segmentsDone,
+                            segmentsTotal = updated.segmentsTotal,
+                            speedBytesPerSec = updated.speedBytesPerSec,
+                            progress = updated.progress,
+                            stageNote = "Downloading HLS segments…",
+                        )
+                        onProgress(state)
+                    }
+                }
+
+                format.kind == StreamKind.DASH_VARIANT && format.downloadUrl.substringBefore('?').endsWith(".mpd", true) -> {
+                    val exportStart = System.currentTimeMillis()
+                    state = state.copy(
+                        status = DownloadTaskStatus.TRANSCODING,
+                        startedAtMs = exportStart,
+                        progress = 0f,
+                        stageNote = "Exporting ${format.label} from DASH…",
+                    )
+                    onProgress(state)
+                    transcodeWithMedia3(
+                        inputUri = Uri.parse(format.downloadUrl),
+                        outFile = outFile,
+                        targetHeightPx = format.heightPx.takeIf { !format.isAudioOnly } ?: 0,
+                        audioOnly = format.isAudioOnly,
+                    ) { pct ->
+                        state = state.copy(
+                            status = DownloadTaskStatus.TRANSCODING,
+                            progress = pct,
+                            stageNote = if (format.isAudioOnly) "Extracting audio…" else "Saving ${format.resolution}…",
+                        )
+                        onProgress(state)
+                    }
+                }
+
+                format.isTranscodeRequired -> {
+                    // Phase 1: download source to cache (0% -> 50%)
+                    val dlWeight = if (format.isAudioOnly) 0.65f else 0.50f
+                    downloadDirectStream(format, tempSourceFile) { bytes, total, speed ->
+                        val rawProg = if (total != null && total > 0L) (bytes.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                        state = state.copy(
+                            status = DownloadTaskStatus.DOWNLOADING,
+                            bytesDownloaded = bytes,
+                            totalBytes = total,
+                            speedBytesPerSec = speed,
+                            progress = rawProg?.times(dlWeight),
+                            stageNote = "Fetching source media…",
+                        )
+                        onProgress(state)
+                    }
+                    // Phase 2: genuine Media3 Transformer resize / audio extraction (50% -> 100%)
+                    val transcodeStart = System.currentTimeMillis()
+                    val stageText = if (format.isAudioOnly) {
+                        "Extracting Audio (M4A)…"
+                    } else {
+                        "Converting to ${format.targetHeightPx}p…"
+                    }
+                    state = state.copy(
+                        status = DownloadTaskStatus.TRANSCODING,
+                        startedAtMs = transcodeStart,
+                        progress = dlWeight,
+                        stageNote = stageText,
+                    )
+                    onProgress(state)
+                    transcodeWithMedia3(
+                        inputUri = Uri.fromFile(tempSourceFile),
+                        outFile = outFile,
+                        targetHeightPx = if (format.isAudioOnly) 0 else format.targetHeightPx,
+                        audioOnly = format.isAudioOnly,
+                    ) { pct ->
+                        val combined = (dlWeight + pct * (1f - dlWeight)).coerceIn(dlWeight, 0.99f)
+                        state = state.copy(
+                            status = DownloadTaskStatus.TRANSCODING,
+                            progress = combined,
+                            stageNote = stageText,
+                        )
+                        onProgress(state)
+                    }
+                }
+
+                else -> {
+                    downloadDirectStream(format, outFile) { bytes, total, speed ->
+                        val effectiveTotal = total ?: format.estimatedSizeBytes
+                        val prog = if (total != null && total > 0L) {
+                            (bytes.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        } else if (effectiveTotal != null && effectiveTotal > 0L) {
+                            (bytes.toFloat() / effectiveTotal.toFloat()).coerceIn(0f, 0.99f)
+                        } else null
+                        state = state.copy(
+                            bytesDownloaded = bytes,
+                            totalBytes = effectiveTotal,
+                            speedBytesPerSec = speed,
+                            progress = prog,
+                            stageNote = "Downloading…",
+                        )
+                        onProgress(state)
+                    }
+                }
+            }
+
+            state = state.copy(status = DownloadTaskStatus.SAVING, progress = 1f, stageNote = "Verifying SHA-256…")
+            onProgress(state)
+
+            val sha = verifier.sha256Hex(outFile)
+            val finalState = state.copy(
+                status = DownloadTaskStatus.COMPLETED,
+                bytesDownloaded = outFile.length(),
+                totalBytes = outFile.length(),
+                progress = 1f,
+                savedFilePath = outFile.absolutePath,
+                savedSha256 = sha,
+                stageNote = null,
+            )
+            onProgress(finalState)
+            finalState
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (outFile.exists()) outFile.delete()
+            val cancelled = state.copy(status = DownloadTaskStatus.CANCELLED, errorMessage = "Download cancelled")
+            onProgress(cancelled)
+            throw e
+        } catch (e: Exception) {
+            if (outFile.exists()) outFile.delete()
+            val failed = state.copy(
+                status = DownloadTaskStatus.FAILED,
+                errorMessage = e.message ?: "Download failed",
+            )
+            onProgress(failed)
+            failed
+        } finally {
+            if (tempSourceFile.exists()) tempSourceFile.delete()
+        }
+    }
+
+    private suspend fun downloadDirectStream(
+        format: MediaFormatOption,
+        outFile: File,
+        onTick: (Long, Long?, Long) -> Unit,
+    ) {
+        val reqBuilder = Request.Builder().url(format.downloadUrl)
+        format.sourceHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Server returned HTTP ${resp.code}")
+            }
+            val body = resp.body ?: throw IllegalStateException("Empty media response")
+            val total = body.contentLength().takeIf { it > 0L }
+            val startMs = System.currentTimeMillis()
+            var lastTickMs = 0L
+            var downloaded = 0L
+
+            body.byteStream().use { input ->
+                FileOutputStream(outFile).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastTickMs >= 160L) {
+                            val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
+                            val speed = (downloaded / elapsedSec).toLong()
+                            onTick(downloaded, total, speed)
+                            lastTickMs = now
+                        }
+                    }
+                }
+            }
+            val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+            onTick(downloaded, total ?: downloaded, (downloaded / elapsedSec).toLong())
+        }
+    }
+
+    private suspend fun downloadHlsVariant(
+        format: MediaFormatOption,
+        outFile: File,
+        onTick: (ActiveDownloadState) -> Unit,
+    ) {
+        val reqBuilder = Request.Builder().url(format.downloadUrl)
+        format.sourceHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+        val playlist = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Variant playlist returned HTTP ${resp.code}")
+            resp.body?.string().orEmpty()
+        }
+
+        if (playlist.contains("#EXT-X-KEY", ignoreCase = true) &&
+            !playlist.contains("METHOD=NONE", ignoreCase = true)
+        ) {
+            throw IllegalStateException("Encrypted HLS stream (#EXT-X-KEY) cannot be downloaded directly.")
+        }
+
+        val segmentUrls = playlist.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("#") }
+            .map { URI(format.downloadUrl).resolve(it).toString() }
+
+        if (segmentUrls.isEmpty()) {
+            throw IllegalStateException("No downloadable segments found in HLS playlist.")
+        }
+
+        val startMs = System.currentTimeMillis()
+        var totalBytes = 0L
+
+        FileOutputStream(outFile).use { output ->
+            segmentUrls.forEachIndexed { idx, segUrl ->
+                coroutineContext.ensureActive()
+                val segReq = Request.Builder().url(segUrl)
+                format.sourceHeaders.forEach { (k, v) -> segReq.header(k, v) }
+                httpClient.newCall(segReq.build()).execute().use { segResp ->
+                    if (!segResp.isSuccessful) {
+                        throw IllegalStateException("Segment ${idx + 1}/${segmentUrls.size} failed (HTTP ${segResp.code})")
+                    }
+                    segResp.body?.byteStream()?.use { input ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            output.write(buf, 0, r)
+                            totalBytes += r
+                        }
+                    }
+                }
+                val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+                val speed = (totalBytes / elapsedSec).toLong()
+                onTick(
+                    ActiveDownloadState(
+                        taskId = "",
+                        title = "",
+                        formatLabel = format.label,
+                        resolution = format.resolution,
+                        sourceUrl = format.downloadUrl,
+                        status = DownloadTaskStatus.DOWNLOADING,
+                        bytesDownloaded = totalBytes,
+                        totalBytes = null,
+                        segmentsDone = idx + 1,
+                        segmentsTotal = segmentUrls.size,
+                        speedBytesPerSec = speed,
+                        progress = (idx + 1).toFloat() / segmentUrls.size.toFloat(),
+                    ),
+                )
+            }
+        }
+    }
+
+    /**
+     * Zero-permission export to the public Downloads/MediaX folder on Android 10+ (API 29+).
+     */
+    suspend fun exportToDeviceDownloads(filePath: String, displayName: String, mimeType: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val src = File(filePath)
+                require(src.exists()) { "Downloaded file no longer exists in Vault." }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MediaX")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("Could not create MediaStore Downloads entry.")
+                    resolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(src).use { input -> input.copyTo(out) }
+                    } ?: throw IllegalStateException("Could not write to Downloads output stream.")
+
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    "Saved to Downloads/MediaX/$displayName"
+                } else {
+                    "Stored safely in app vault: ${src.name}"
+                }
+            }
+        }
+
+    fun deleteVaultFile(filePath: String): Boolean {
+        val f = File(filePath)
+        return if (f.exists() && f.canonicalPath.startsWith(fileStore.vaultDir.canonicalPath)) {
+            f.delete()
+        } else {
+            false
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private suspend fun transcodeWithMedia3(
+        inputUri: Uri,
+        outFile: File,
+        targetHeightPx: Int,
+        audioOnly: Boolean,
+        onPercent: (Float) -> Unit,
+    ) = withContext(Dispatchers.Main) {
+        val done = CompletableDeferred<Unit>()
+        val builder = Transformer.Builder(context)
+            .setAudioMimeType(MimeTypes.AUDIO_AAC)
+        if (!audioOnly) {
+            builder.setVideoMimeType(MimeTypes.VIDEO_H264)
+        }
+        val transformer = builder.addListener(
+            object : Transformer.Listener {
+                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                    if (!done.isCompleted) done.complete(Unit)
+                }
+
+                override fun onError(
+                    composition: Composition,
+                    exportResult: ExportResult,
+                    exportException: ExportException,
+                ) {
+                    if (!done.isCompleted) {
+                        done.completeExceptionally(
+                            IllegalStateException(
+                                exportException.localizedMessage ?: "Media3 conversion failed (${exportException.errorCodeName})",
+                            ),
+                        )
+                    }
+                }
+            },
+        ).build()
+
+        val mediaItem = MediaItem.fromUri(inputUri)
+        val edited = if (audioOnly) {
+            EditedMediaItem.Builder(mediaItem)
+                .setRemoveVideo(true)
+                .build()
+        } else if (targetHeightPx > 0) {
+            EditedMediaItem.Builder(mediaItem)
+                .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(targetHeightPx))))
+                .build()
+        } else {
+            EditedMediaItem.Builder(mediaItem).build()
+        }
+
+        if (outFile.exists()) outFile.delete()
+        transformer.start(edited, outFile.absolutePath)
+
+        val pollJob = launch {
+            val holder = ProgressHolder()
+            while (!done.isCompleted) {
+                if (transformer.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                    onPercent((holder.progress / 100f).coerceIn(0f, 1f))
+                }
+                delay(200L)
+            }
+        }
+
+        try {
+            done.await()
+            onPercent(1f)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            transformer.cancel()
+            throw e
+        } finally {
+            pollJob.cancel()
+        }
+    }
+
+    private fun sanitizeFilename(raw: String): String {
+        return raw.replace(Regex("[^a-zA-Z0-9._ -]"), "_").trim().replace(Regex("\\s+"), "_")
+    }
+}
