@@ -141,6 +141,7 @@ private fun MediaXRoot(viewModel: MediaXViewModel = viewModel()) {
                             onSavePoTokenProvider = viewModel::savePoTokenProviderUrl,
                             onClearHttpDiagnostic = viewModel::clearHttpDiagnostic,
                             onReportCopied = viewModel::notifyReportCopied,
+                            onRunRuntimeSelfTest = viewModel::runEmbeddedRuntimeSelfTest,
                         )
 
                         else -> ExtractScreen(

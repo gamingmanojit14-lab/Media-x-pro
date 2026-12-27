@@ -44,6 +44,11 @@ jobs:
             exit 1
           fi
 
+      - name: Set up Python 3.11 for Chaquopy
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -118,6 +123,56 @@ jobs:
             exit 1
           fi
           echo "Verified exact debug APK: ${APK_PATH}"
+
+      - name: Verify mandatory embedded engines in APK
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import io, sys, zipfile
+          apk_path = "app/build/outputs/apk/debug/app-debug.apk"
+          required_entries = [
+              "lib/arm64-v8a/libpython3.11.so",
+              "lib/arm64-v8a/libffmpeg.so",
+              "lib/arm64-v8a/libffmpeg.zip.so",
+              "lib/arm64-v8a/libffprobe.so",
+              "lib/arm64-v8a/libqjs.so",
+              "assets/chaquopy/app.imy",
+              "assets/chaquopy/requirements-common.imy",
+              "assets/chaquopy/requirements-arm64-v8a.imy",
+          ]
+          required_py_pkgs = [
+              "yt_dlp",
+              "yt_dlp_ejs",
+              "gallery_dl",
+              "streamlink",
+              "you_get",
+              "certifi",
+              "mutagen",
+              "Cryptodome",
+              "urllib3",
+              "websockets",
+          ]
+          with zipfile.ZipFile(apk_path, "r") as apk:
+              names = set(apk.namelist())
+              missing = [e for e in required_entries if e not in names]
+              if missing:
+                  print(f"::error::Missing mandatory native/Chaquopy APK entries: {missing}")
+                  sys.exit(1)
+              top_dirs = set()
+              for imy_name in ("assets/chaquopy/requirements-common.imy", "assets/chaquopy/requirements-arm64-v8a.imy"):
+                  data = apk.read(imy_name)
+                  with zipfile.ZipFile(io.BytesIO(data), "r") as imy:
+                      for entry in imy.namelist():
+                          top_dirs.add(entry.split("/", 1)[0])
+              missing_pkgs = [p for p in required_py_pkgs if p not in top_dirs]
+              if missing_pkgs:
+                  print(f"::error::Missing mandatory Python packages inside APK requirements bundles: {missing_pkgs}")
+                  sys.exit(1)
+              print("All mandatory ARM64 native libraries and Python downloader packages verified inside APK:")
+              for e in required_entries:
+                  print(f"  OK {e} ({apk.getinfo(e).file_size:,} bytes)")
+              print("  OK Python packages:", ", ".join(required_py_pkgs))
+          PY
 
       - name: Upload debug APK artifact
         id: upload_artifact

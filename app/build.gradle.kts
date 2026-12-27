@@ -6,6 +6,7 @@ plugins {
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
+  alias(libs.plugins.chaquopy)
 }
 
 android {
@@ -20,6 +21,10 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    ndk {
+      abiFilters += listOf("arm64-v8a", "x86_64")
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -67,6 +72,31 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  packaging {
+    jniLibs {
+      // Required so bundled native executables (ffmpeg, ffprobe, qjs) unpack with +x in nativeLibraryDir.
+      useLegacyPackaging = true
+    }
+  }
+}
+
+chaquopy {
+  defaultConfig {
+    version = "3.11"
+    buildPython("python3")
+    pip {
+      install("yt-dlp==2026.12.12")
+      install("yt-dlp-ejs==0.9.0")
+      install("gallery-dl==1.32.23")
+      install("streamlink==8.6.3")
+      install("you-get==0.4.1700")
+      install("certifi==2026.11.20")
+      install("mutagen==1.48.1")
+      install("pycryptodomex==3.21.0")
+      install("urllib3==2.8.1")
+      install("websockets==17.4")
+    }
   }
 }
 
@@ -130,6 +160,9 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.youtubedl.android.library)
+  implementation(libs.youtubedl.android.ffmpeg)
+  implementation(libs.androidx.work.runtime.ktx)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

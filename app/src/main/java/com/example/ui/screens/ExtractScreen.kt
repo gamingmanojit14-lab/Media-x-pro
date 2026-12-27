@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
@@ -501,7 +503,10 @@ fun ExtractScreen(
                                         contentDescription = null,
                                         tint = if (ext.isDrmOrUnsupported) MaterialTheme.colorScheme.onSurfaceVariant else sem.errorFg,
                                     )
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
                                         Text(
                                             text = ext.title,
                                             style = MaterialTheme.typography.titleSmall,
@@ -512,6 +517,65 @@ fun ExtractScreen(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                        val pr = ext.platformReport
+                                        if (pr != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("platform_diagnostic_report"),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    MetaRow("Platform", pr.platformName)
+                                                    MetaRow("Extractor", pr.extractorName, mono = true)
+                                                    MetaRow("Engine", pr.engineVersion, mono = true)
+                                                    MetaRow("Failure stage", pr.failureStage)
+                                                    MetaRow(
+                                                        "HTTP status",
+                                                        pr.httpStatus?.toString() ?: "N/A (not HTTP error)",
+                                                    )
+                                                    if (pr.missingDependencies.isNotEmpty()) {
+                                                        Text(
+                                                            text = "Missing: ${pr.missingDependencies.joinToString("; ")}",
+                                                            style = MonoMetaStyle,
+                                                            color = sem.errorFg,
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = "Suggested repair: ${pr.suggestedRepair}",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.End,
+                                                    ) {
+                                                        TextButton(
+                                                            onClick = {
+                                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                                cm.setPrimaryClip(ClipData.newPlainText("MediaX Platform Diagnostic", pr.toFormattedText()))
+                                                                onReportCopied()
+                                                            },
+                                                            modifier = Modifier
+                                                                .height(48.dp)
+                                                                .testTag("copy_platform_report_button"),
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.ContentCopy,
+                                                                contentDescription = "Copy platform diagnostic report",
+                                                                modifier = Modifier.size(16.dp),
+                                                            )
+                                                            Spacer(modifier = Modifier.width(6.dp))
+                                                            Text("Copy Report")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 }

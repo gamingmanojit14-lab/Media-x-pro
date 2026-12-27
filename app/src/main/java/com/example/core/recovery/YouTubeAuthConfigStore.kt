@@ -115,6 +115,8 @@ class YouTubeAuthConfigStore(private val context: Context) {
         return allowedCookieHostSuffixes.any { h == it || h.endsWith(".$it") }
     }
 
+    fun cookieFileForYtDlp(): File? = cookieFile.takeIf { it.exists() && it.length() > 0L }
+
     private fun readValidEntries(): List<CookieEntry> {
         if (!cookieFile.exists()) return emptyList()
         return runCatching { parseNetscapeCookies(cookieFile.readText()) }.getOrDefault(emptyList())

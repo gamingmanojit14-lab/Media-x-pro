@@ -1,10 +1,14 @@
 package com.example.core.extractor
 
 import android.media.MediaMetadataRetriever
+import com.example.core.diagnostics.PlatformFailureReport
+import com.example.core.diagnostics.PlatformRuntimeDiagnostic
 import com.example.core.recovery.FailureStage
 import com.example.core.recovery.Http403DiagnosticReport
 import com.example.core.recovery.YouTube403SelfRepair
 import com.example.core.recovery.YouTubeAuthConfigStore
+import com.example.core.runtime.EmbeddedPythonBridge
+import com.example.core.runtime.PythonExtractOutcome
 import com.example.core.storage.EngineFileStore
 import com.example.data.model.SignedManifest
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +27,8 @@ class MediaExtractorService(
     private val fileStore: EngineFileStore,
     private val http403Repair: YouTube403SelfRepair? = null,
     private val authStore: YouTubeAuthConfigStore? = null,
+    private val platformDiagnostic: PlatformRuntimeDiagnostic? = null,
+    private val pythonBridge: EmbeddedPythonBridge? = null,
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -42,7 +48,12 @@ class MediaExtractorService(
         data class Ok(val media: ExtractedMedia) : ExtractResult
         data class EngineBroken(val engineId: String, val title: String, val detail: String) : ExtractResult
         data class AccessRestricted(val report: Http403DiagnosticReport) : ExtractResult
-        data class Failed(val title: String, val detail: String, val isDrmOrUnsupported: Boolean = false) : ExtractResult
+        data class Failed(
+            val title: String,
+            val detail: String,
+            val isDrmOrUnsupported: Boolean = false,
+            val platformReport: PlatformFailureReport? = null,
+        ) : ExtractResult
     }
 
     private fun buildRequestHeaders(url: String): Map<String, String> {
@@ -125,7 +136,42 @@ class MediaExtractorService(
                 pathExt == "mpd" -> extractDashManifest(trimmed, host)
                 pathExt in directVideoExts -> extractDirectMedia(trimmed, host, isAudio = false)
                 pathExt in directAudioExts -> extractDirectMedia(trimmed, host, isAudio = true)
-                else -> probeAndExtract(trimmed, host)
+                else -> {
+                    val pyOutcome = pythonBridge?.extractMedia(
+                        url = trimmed,
+                        cookiesFile = authStore?.cookieFileForYtDlp(),
+                    )
+                    when (pyOutcome) {
+                        is PythonExtractOutcome.Ok -> ExtractResult.Ok(pyOutcome.media)
+                        is PythonExtractOutcome.HttpError -> diagnoseRestriction(
+                            url = trimmed,
+                            statusCode = pyOutcome.httpStatus,
+                            bodySnippet = pyOutcome.errorMessage,
+                            responseHeaders = emptyMap(),
+                            requestHeaders = buildRequestHeaders(trimmed),
+                        )
+                        is PythonExtractOutcome.Failed -> {
+                            val diag = (platformDiagnostic ?: PlatformRuntimeDiagnostic(null, fileStore)).buildFailureReport(
+                                url = trimmed,
+                                failureStage = pyOutcome.stage,
+                                httpStatus = null,
+                                summary = pyOutcome.errorMessage,
+                                overrideExtractor = pyOutcome.extractor,
+                            )
+                            val fallback = probeAndExtract(trimmed, host)
+                            if (fallback is ExtractResult.Ok && fallback.media.formats.isNotEmpty()) {
+                                fallback
+                            } else {
+                                ExtractResult.Failed(
+                                    title = "Extraction failed (${pyOutcome.stage})",
+                                    detail = pyOutcome.errorMessage,
+                                    platformReport = diag,
+                                )
+                            }
+                        }
+                        is PythonExtractOutcome.Unavailable, null -> probeAndExtract(trimmed, host)
+                    }
+                }
             }
         } catch (e: Exception) {
             ExtractResult.Failed(
@@ -229,9 +275,16 @@ class MediaExtractorService(
                 return diagnoseRestriction(url, resp.code, snippet, respHdrs, reqHeaders)
             }
             if (!resp.isSuccessful && resp.code != 206) {
+                val diag = (platformDiagnostic ?: PlatformRuntimeDiagnostic(null, fileStore)).buildFailureReport(
+                    url = url,
+                    failureStage = "Metadata Extraction (Direct Probe)",
+                    httpStatus = resp.code,
+                    summary = "Remote server returned HTTP ${resp.code} for direct media.",
+                )
                 return ExtractResult.Failed(
                     title = "Remote server returned HTTP ${resp.code}",
                     detail = "Unable to access this media file directly. The server may require login or have expired the link.",
+                    platformReport = diag,
                 )
             }
             resp.header("Content-Type")?.let { if (it.isNotBlank()) contentType = it.substringBefore(';').trim() }
@@ -342,9 +395,17 @@ class MediaExtractorService(
                 return diagnoseRestriction(url, resp.code, snippet, respHdrs, reqHeaders)
             }
             if (!resp.isSuccessful) {
+                val diag = (platformDiagnostic ?: PlatformRuntimeDiagnostic(null, fileStore)).buildFailureReport(
+                    url = url,
+                    failureStage = "Metadata Extraction (DASH Manifest)",
+                    httpStatus = resp.code,
+                    summary = "DASH manifest returned HTTP ${resp.code} from $host.",
+                    overrideExtractor = "dash_mpd_parser",
+                )
                 return ExtractResult.Failed(
                     title = "DASH manifest returned HTTP ${resp.code}",
                     detail = "Could not load the .mpd manifest from $host.",
+                    platformReport = diag,
                 )
             }
             resp.body?.string().orEmpty()
@@ -403,9 +464,17 @@ class MediaExtractorService(
                 return diagnoseRestriction(url, resp.code, snippet, respHdrs, reqHeaders)
             }
             if (!resp.isSuccessful) {
+                val diag = (platformDiagnostic ?: PlatformRuntimeDiagnostic(null, fileStore)).buildFailureReport(
+                    url = url,
+                    failureStage = "Metadata Extraction (HLS Playlist)",
+                    httpStatus = resp.code,
+                    summary = "HLS playlist returned HTTP ${resp.code} from $host.",
+                    overrideExtractor = "hls_m3u8_parser",
+                )
                 return ExtractResult.Failed(
                     title = "HLS playlist returned HTTP ${resp.code}",
                     detail = "Could not load the .m3u8 manifest from $host.",
+                    platformReport = diag,
                 )
             }
             resp.body?.string().orEmpty()
@@ -614,9 +683,16 @@ class MediaExtractorService(
                 return diagnoseRestriction(url, resp.code, snippet, respHdrs, reqHeaders)
             }
             if (!resp.isSuccessful) {
+                val diag = (platformDiagnostic ?: PlatformRuntimeDiagnostic(null, fileStore)).buildFailureReport(
+                    url = url,
+                    failureStage = "Metadata Extraction (HTML Page)",
+                    httpStatus = resp.code,
+                    summary = "Page returned HTTP ${resp.code} from $host.",
+                )
                 return ExtractResult.Failed(
                     title = "Page returned HTTP ${resp.code}",
                     detail = "Server denied access or returned an error for $host.",
+                    platformReport = diag,
                 )
             }
             val ct = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
@@ -764,11 +840,30 @@ class MediaExtractorService(
             html.contains("fairplay", ignoreCase = true) ||
             html.contains("encrypted-media", ignoreCase = true)
 
+        val diagHelper = platformDiagnostic ?: PlatformRuntimeDiagnostic(null, fileStore)
+        val platformInfo = diagHelper.classifyPlatform(url)
+        val caps = diagHelper.inspectCapabilities()
+
+        if (sortedFormats.isEmpty() && !drmHint && platformInfo.requiresNativeEngine && !caps.isTermuxParityReady) {
+            val report = diagHelper.buildFailureReport(
+                url = url,
+                failureStage = "Runtime Capability Check",
+                httpStatus = null,
+                summary = "${platformInfo.platformName} requires an embedded CPython yt-dlp runtime with a JS runtime (QuickJS/Deno) and native FFmpeg. This APK currently bundles declarative JSON manifests only.",
+            )
+            return ExtractResult.Failed(
+                title = "${platformInfo.platformName}: Embedded engine required",
+                detail = report.summary,
+                isDrmOrUnsupported = false,
+                platformReport = report,
+            )
+        }
+
         val notice = when {
             sortedFormats.isEmpty() && drmHint ->
                 "This page appears to use DRM encryption (Widevine/FairPlay). MediaX cannot extract protected streams."
             sortedFormats.isEmpty() ->
-                "Metadata extracted cleanly, but no direct downloadable MP4/WebM/HLS stream URL was exposed in the page HTML. Sites using JS-signed/dynamic streams or login protection are not bypassed."
+                "Metadata extracted cleanly, but no direct downloadable MP4/WebM/HLS stream URL was exposed in the page HTML. Sites using JS-signed/dynamic streams require the embedded CPython yt-dlp runtime."
             else -> null
         }
 

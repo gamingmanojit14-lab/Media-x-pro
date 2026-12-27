@@ -6,6 +6,7 @@ enum class StreamKind {
     HLS_MASTER,
     HLS_VARIANT,
     DASH_VARIANT,
+    YTDLP_ENGINE,
 }
 
 data class MediaFormatOption(
@@ -26,6 +27,8 @@ data class MediaFormatOption(
     val isTranscodeRequired: Boolean = false,
     val targetHeightPx: Int = 0,
     val sourceTag: String? = null,
+    val formatSelector: String? = null,
+    val needsMerge: Boolean = false,
 )
 
 data class ExtractedMedia(
@@ -41,6 +44,10 @@ data class ExtractedMedia(
     val isDrmRestricted: Boolean = false,
     val notice: String? = null,
     val extractedAtEpochMs: Long = System.currentTimeMillis(),
+    val isPlaylist: Boolean = false,
+    val playlistCount: Int = 0,
+    val subtitles: List<String> = emptyList(),
+    val engineVersion: String? = null,
 )
 
 sealed interface ExtractionState {
@@ -59,6 +66,7 @@ sealed interface ExtractionState {
         val detail: String,
         val isDrmOrUnsupported: Boolean = false,
         val diagnosticReport: com.example.core.recovery.Http403DiagnosticReport? = null,
+        val platformReport: com.example.core.diagnostics.PlatformFailureReport? = null,
     ) : ExtractionState
 }
 

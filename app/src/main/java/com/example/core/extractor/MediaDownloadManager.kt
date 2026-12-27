@@ -21,6 +21,8 @@ import androidx.media3.transformer.Transformer
 import com.example.core.recovery.FailureStage
 import com.example.core.recovery.YouTube403SelfRepair
 import com.example.core.recovery.YouTubeAuthConfigStore
+import com.example.core.runtime.EmbeddedPythonBridge
+import com.example.core.runtime.PythonDownloadOutcome
 import com.example.core.security.CryptoVerifier
 import com.example.core.storage.EngineFileStore
 import com.example.data.model.SignedManifest
@@ -54,6 +56,7 @@ class MediaDownloadManager(
     private val verifier: CryptoVerifier,
     private val http403Repair: YouTube403SelfRepair? = null,
     private val authStore: YouTubeAuthConfigStore? = null,
+    private val pythonBridge: EmbeddedPythonBridge? = null,
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -92,9 +95,64 @@ class MediaDownloadManager(
         )
         onProgress(state)
 
+        var finalTargetFile = outFile
         val tempSourceFile = File(context.cacheDir, "mediax_src_${taskId}.tmp")
         try {
             when {
+                format.kind == StreamKind.YTDLP_ENGINE -> {
+                    val bridge = pythonBridge
+                        ?: throw IllegalStateException("Embedded Python runtime is unavailable for yt-dlp downloads.")
+                    val selector = format.formatSelector ?: format.id
+                    state = state.copy(
+                        stageNote = if (format.needsMerge) "Downloading via yt-dlp + FFmpeg merge…" else "Downloading via yt-dlp…",
+                    )
+                    onProgress(state)
+                    val outcome = bridge.downloadMedia(
+                        url = format.downloadUrl,
+                        formatSelector = selector,
+                        outputDir = fileStore.vaultDir,
+                        safeTitle = "${safeBase}_${resTag}",
+                        cookiesFile = authStore?.cookieFileForYtDlp(),
+                    ) { status, downloaded, total, speed, _ ->
+                        val effTotal = total.takeIf { it > 0L } ?: format.estimatedSizeBytes
+                        val prog = if (effTotal != null && effTotal > 0L) {
+                            (downloaded.toFloat() / effTotal.toFloat()).coerceIn(0f, 0.99f)
+                        } else null
+                        val stageText = when (status) {
+                            "finished" -> if (format.needsMerge) "Merging audio & video (FFmpeg)…" else "Finalizing file…"
+                            else -> if (format.needsMerge) "Downloading streams (yt-dlp)…" else "Downloading via yt-dlp…"
+                        }
+                        state = state.copy(
+                            status = if (status == "finished" && format.needsMerge) DownloadTaskStatus.TRANSCODING else DownloadTaskStatus.DOWNLOADING,
+                            bytesDownloaded = downloaded,
+                            totalBytes = effTotal,
+                            speedBytesPerSec = speed,
+                            progress = prog,
+                            stageNote = stageText,
+                        )
+                        onProgress(state)
+                    }
+                    when (outcome) {
+                        is PythonDownloadOutcome.Ok -> {
+                            finalTargetFile = File(outcome.filePath)
+                        }
+                        is PythonDownloadOutcome.HttpError -> {
+                            throw HttpAccessDeniedException(
+                                httpStatus = outcome.httpStatus,
+                                failingUrl = format.downloadUrl,
+                                responseBodySnippet = outcome.errorMessage,
+                                responseHeaders = emptyMap(),
+                                requestHeaders = buildMap {
+                                    put("User-Agent", YouTube403SelfRepair.DEFAULT_CLIENT_UA)
+                                },
+                            )
+                        }
+                        is PythonDownloadOutcome.Failed -> {
+                            throw IllegalStateException(outcome.errorMessage)
+                        }
+                    }
+                }
+
                 format.kind == StreamKind.HLS_VARIANT -> {
                     downloadHlsVariant(format, outFile) { updated ->
                         state = state.copy(
@@ -203,13 +261,13 @@ class MediaDownloadManager(
             state = state.copy(status = DownloadTaskStatus.SAVING, progress = 1f, stageNote = "Verifying SHA-256…")
             onProgress(state)
 
-            val sha = verifier.sha256Hex(outFile)
+            val sha = verifier.sha256Hex(finalTargetFile)
             val finalState = state.copy(
                 status = DownloadTaskStatus.COMPLETED,
-                bytesDownloaded = outFile.length(),
-                totalBytes = outFile.length(),
+                bytesDownloaded = finalTargetFile.length(),
+                totalBytes = finalTargetFile.length(),
                 progress = 1f,
-                savedFilePath = outFile.absolutePath,
+                savedFilePath = finalTargetFile.absolutePath,
                 savedSha256 = sha,
                 stageNote = null,
             )

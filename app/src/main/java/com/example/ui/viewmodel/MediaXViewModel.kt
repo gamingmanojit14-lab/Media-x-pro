@@ -8,6 +8,8 @@ import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.diagnostics.DiagnosticEngine
+import com.example.core.diagnostics.PlatformRuntimeDiagnostic
+import com.example.core.diagnostics.RuntimeCapabilitySnapshot
 import com.example.core.extractor.ActiveDownloadState
 import com.example.core.extractor.DownloadTaskStatus
 import com.example.core.extractor.ExtractionState
@@ -24,9 +26,13 @@ import com.example.core.recovery.YouTube403SelfRepair
 import com.example.core.recovery.YouTubeAuthConfig
 import com.example.core.recovery.YouTubeAuthConfigStore
 import com.example.core.repair.SelfHealingOrchestrator
+import com.example.core.runtime.EmbeddedPythonBridge
+import com.example.core.runtime.EmbeddedRuntimeProbeResult
 import com.example.core.security.CryptoVerifier
 import com.example.core.security.TrustedKeyPin
+import com.example.core.service.MediaDownloadForegroundService
 import com.example.core.storage.EngineFileStore
+import com.example.core.worker.EngineHealthWorker
 import com.example.data.local.DiagnosticReportEntity
 import com.example.data.local.DownloadJobEntity
 import com.example.data.local.DownloadedMediaEntity
@@ -102,6 +108,10 @@ data class MediaXUiState(
     val youtubeAuthConfig: YouTubeAuthConfig = YouTubeAuthConfig(),
     val lastHttpDiagnostic: Http403DiagnosticReport? = null,
     val isRecoveringHttp403: Boolean = false,
+    // Actual Embedded Runtime Capability Audit & Live CPython Probe
+    val runtimeCapabilities: RuntimeCapabilitySnapshot? = null,
+    val runtimeProbe: EmbeddedRuntimeProbeResult? = null,
+    val isProbingRuntime: Boolean = false,
 )
 
 class MediaXViewModel(application: Application) : AndroidViewModel(application) {
@@ -114,9 +124,11 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
     private val http403Repair = YouTube403SelfRepair(fileStore, authStore)
     private val manifestRepo = ManifestRepository(application, fileStore, verifier)
     private val diagnosticEngine = DiagnosticEngine(fileStore, verifier, dao)
+    private val platformDiagnostic = PlatformRuntimeDiagnostic(application, fileStore)
+    private val pythonBridge = EmbeddedPythonBridge(application)
     private val orchestrator = SelfHealingOrchestrator(fileStore, verifier, diagnosticEngine, dao)
-    private val extractorService = MediaExtractorService(fileStore, http403Repair, authStore)
-    private val downloadManager = MediaDownloadManager(application, fileStore, verifier, http403Repair, authStore)
+    private val extractorService = MediaExtractorService(fileStore, http403Repair, authStore, platformDiagnostic, pythonBridge)
+    private val downloadManager = MediaDownloadManager(application, fileStore, verifier, http403Repair, authStore, pythonBridge)
 
     private var downloadJob: Job? = null
 
@@ -163,12 +175,51 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                     network = net,
                     summary = initialSnapshot.summary,
                     expectedVaultChecksum = vaultHash,
+                    runtimeCapabilities = platformDiagnostic.inspectCapabilities(),
                 )
+            }
+
+            EngineHealthWorker.schedulePeriodic(getApplication())
+
+            viewModelScope.launch {
+                val probe = withContext(Dispatchers.IO) { pythonBridge.probeRuntime() }
+                _uiState.update {
+                    it.copy(
+                        runtimeProbe = probe,
+                        runtimeCapabilities = platformDiagnostic.inspectCapabilities(probe),
+                    )
+                }
             }
 
             // Autonomous self-healing: automatically fix broken/outdated engines silently!
             if (_uiState.value.autoRepairEnabled) {
                 runSilentAutoHealIfNeeded(manifest, vaultHash)
+            }
+        }
+    }
+
+    fun runEmbeddedRuntimeSelfTest() {
+        if (_uiState.value.isProbingRuntime) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProbingRuntime = true) }
+            val probe = withContext(Dispatchers.IO) { pythonBridge.probeRuntime() }
+            val pkgOk = probe.packages.count { it.available }
+            val pkgTotal = probe.packages.size
+            val binOk = probe.binaries.count { it.available }
+            val binTotal = probe.binaries.size
+            val banner = when {
+                !probe.pythonAvailable -> "Embedded Python unavailable: ${probe.initError ?: "init failed"}"
+                probe.isFullEngineReady -> "Runtime self-test passed: Python ${probe.pythonVersion}, $pkgOk/$pkgTotal pkgs, $binOk/$binTotal binaries"
+                else -> "Partial runtime: $pkgOk/$pkgTotal Python pkgs, $binOk/$binTotal native binaries ready"
+            }
+            _uiState.update {
+                it.copy(
+                    isProbingRuntime = false,
+                    runtimeProbe = probe,
+                    runtimeCapabilities = platformDiagnostic.inspectCapabilities(probe),
+                    lastBannerMessage = banner,
+                    lastBannerIsError = !probe.pythonAvailable,
+                )
             }
         }
     }
@@ -395,6 +446,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                                                 title = retryRes.title,
                                                 detail = retryRes.detail,
                                                 isDrmOrUnsupported = retryRes.isDrmOrUnsupported,
+                                                platformReport = retryRes.platformReport,
                                             ),
                                         )
                                     }
@@ -441,6 +493,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                                 title = res.title,
                                 detail = res.detail,
                                 isDrmOrUnsupported = res.isDrmOrUnsupported,
+                                platformReport = res.platformReport,
                             ),
                         )
                     }
@@ -694,7 +747,15 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
 
         val taskId = UUID.randomUUID().toString()
         downloadJob = viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            MediaDownloadForegroundService.startOrUpdate(
+                context = appCtx,
+                title = success.media.title,
+                text = "Preparing ${format.resolution}…",
+                progress = -1,
+            )
             try {
+                var lastNotifMs = 0L
                 val finalState = downloadManager.downloadFormat(
                     taskId = taskId,
                     mediaTitle = success.media.title,
@@ -702,6 +763,17 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                     manifest = state.manifest,
                 ) { progressState ->
                     _uiState.update { it.copy(activeDownload = progressState) }
+                    val now = System.currentTimeMillis()
+                    if (now - lastNotifMs >= 450L) {
+                        lastNotifMs = now
+                        val pct = progressState.progress?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: -1
+                        MediaDownloadForegroundService.startOrUpdate(
+                            context = appCtx,
+                            title = success.media.title,
+                            text = progressState.stageNote ?: if (pct >= 0) "$pct% downloaded" else "Downloading…",
+                            progress = pct,
+                        )
+                    }
                 }
 
                 if (finalState.status == DownloadTaskStatus.COMPLETED && finalState.savedFilePath != null) {
@@ -749,6 +821,8 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                 }
             } catch (_: CancellationException) {
                 _uiState.update { it.copy(lastBannerMessage = "Download cancelled.", lastBannerIsError = false) }
+            } finally {
+                MediaDownloadForegroundService.stop(appCtx)
             }
         }
     }
@@ -813,6 +887,7 @@ class MediaXViewModel(application: Application) : AndroidViewModel(application) 
                     engines = snapshot.engines,
                     storage = snapshot.storage,
                     summary = snapshot.summary,
+                    runtimeCapabilities = platformDiagnostic.inspectCapabilities(state.runtimeProbe),
                     lastBannerMessage = if (showToast) {
                         if (snapshot.summary.autoRepairableCount == 0) {
                             "All engines healthy"

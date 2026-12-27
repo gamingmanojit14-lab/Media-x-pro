@@ -140,6 +140,7 @@ fun RepairCenterScreen(
     onSavePoTokenProvider: (String) -> Unit,
     onClearHttpDiagnostic: () -> Unit,
     onReportCopied: () -> Unit,
+    onRunRuntimeSelfTest: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
@@ -311,6 +312,137 @@ fun RepairCenterScreen(
                                             label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
                                             shape = RoundedCornerShape(10.dp),
                                             modifier = Modifier.testTag("theme_chip_${mode.name.lowercase()}"),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2b. Live Embedded Python Runtime & Native Binary Self-Test
+                val runtimeCaps = uiState.runtimeCapabilities
+                val runtimeProbe = uiState.runtimeProbe
+                if (runtimeCaps != null || runtimeProbe != null) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Bottom,
+                        ) {
+                            SettingsSectionLabel("Embedded Runtime Status")
+                            TextButton(
+                                onClick = onRunRuntimeSelfTest,
+                                enabled = !uiState.isProbingRuntime,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("run_runtime_selftest_button"),
+                            ) {
+                                if (uiState.isProbingRuntime) {
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Testing…")
+                                } else {
+                                    Text("Run Self-Test")
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        val coreRows = buildList {
+                            add(
+                                Triple(
+                                    "CPython Runtime",
+                                    runtimeCaps?.pythonDetail ?: "Pending runtime probe…",
+                                    runtimeCaps?.hasEmbeddedPython == true,
+                                ),
+                            )
+                            add(
+                                Triple(
+                                    "yt-dlp Engine",
+                                    runtimeCaps?.ytDlpDetail ?: "Pending runtime probe…",
+                                    runtimeCaps?.hasExecutableYtDlp == true,
+                                ),
+                            )
+                            add(
+                                Triple(
+                                    "QuickJS Runtime",
+                                    runtimeCaps?.jsRuntimeDetail ?: "Pending runtime probe…",
+                                    runtimeCaps?.hasJsRuntime == true,
+                                ),
+                            )
+                            add(
+                                Triple(
+                                    "FFmpeg & FFprobe",
+                                    runtimeCaps?.ffmpegDetail ?: "Pending runtime probe…",
+                                    runtimeCaps?.hasNativeFfmpeg == true,
+                                ),
+                            )
+                            runtimeProbe?.packages?.filter { it.moduleName != "yt_dlp" }?.forEach { pkg ->
+                                add(
+                                    Triple(
+                                        pkg.displayName,
+                                        if (pkg.available) {
+                                            "Imported v${pkg.version ?: "ok"}"
+                                        } else {
+                                            pkg.error ?: "Import failed"
+                                        },
+                                        pkg.available,
+                                    ),
+                                )
+                            }
+                            runtimeProbe?.binaries?.filter { it.key == "ffprobe" }?.forEach { bin ->
+                                add(
+                                    Triple(
+                                        bin.displayName,
+                                        if (bin.available) {
+                                            bin.version?.take(72) ?: "Executed ok"
+                                        } else {
+                                            bin.error ?: "Binary unavailable"
+                                        },
+                                        bin.available,
+                                    ),
+                                )
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            coreRows.forEachIndexed { idx, (label, detail, present) ->
+                                Surface(
+                                    shape = segmentedGroupShape(idx, coreRows.size),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Memory,
+                                            contentDescription = null,
+                                            tint = if (present) sem.healthyFg else sem.warningFg,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(label, style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp))
+                                            Text(
+                                                text = detail,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        StatusTag(
+                                            label = if (present) {
+                                                if (runtimeProbe != null) "Verified" else "Detected"
+                                            } else {
+                                                "Missing"
+                                            },
+                                            fg = if (present) sem.healthyFg else sem.warningFg,
+                                            bg = if (present) sem.healthyBg else sem.warningBg,
                                         )
                                     }
                                 }
